@@ -1,7 +1,11 @@
 import json
 import os
 import socket
+import ssl
+import threading
 from pathlib import Path
+
+import pytest
 
 from fdekit import preflight, validate, rollout, handoff
 from fdekit.cli import main
@@ -49,6 +53,66 @@ def test_disk_and_tool():
     assert not preflight.check_disk("/", 10**9).ok
     assert not preflight.check_tool("definitely-not-installed", "1.0").ok
     assert preflight.check_tool("python3", "3.0").ok
+
+
+def test_missing_mount_is_a_result_and_the_other_checks_still_run(tmp_path, capsys):
+    spec = tmp_path / "env.toml"
+    spec.write_text(f"""[[disk]]
+path = '{tmp_path / "data"}'
+min_gb = 1
+[[tools]]
+name = "python3"
+min_version = "3.0"
+""")
+    assert main(["preflight", str(spec)]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  disk" in out and "mount" in out
+    assert "PASS  tool python3" in out
+
+
+@pytest.mark.parametrize("code, fix", [
+    (10, "renew"),          # expired
+    (9, "clock"),           # not valid yet
+    (62, "hostname"),       # wrong name
+    (18, "CA bundle"),      # self-signed
+    (19, "CA bundle"),      # private root
+    (20, "CA bundle"),      # issuer not known
+])
+def test_tls_next_step_fits_the_certificate_problem(monkeypatch, code, fix):
+    err = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    err.verify_code = code
+
+    class Context:
+        def wrap_socket(self, *a, **k):
+            raise err
+
+    monkeypatch.setattr(ssl, "create_default_context", Context)
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        r = preflight.check_tls("127.0.0.1", s.getsockname()[1])
+    assert not r.ok and fix in r.fix
+
+
+def test_tls_next_step_when_there_is_no_tls():
+    # The port is closed.
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    assert "firewall" in preflight.check_tls("127.0.0.1", port, timeout=1).fix
+
+    # The name does not resolve.
+    assert "resolver" in preflight.check_tls("no-such-host.invalid").fix
+
+    # The port is open and speaks something else.
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        def answer():
+            c, _ = s.accept()
+            with c:
+                c.recv(1024)
+                c.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        th = threading.Thread(target=answer)
+        th.start()
+        r = preflight.check_tls("127.0.0.1", s.getsockname()[1])
+        th.join()
+    assert "TLS 1.2" in r.fix
 
 
 def test_preflight_cli_exit_codes():
